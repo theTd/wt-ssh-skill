@@ -68,6 +68,8 @@ namespace WtSshVault {
         static extern IntPtr GetConsoleWindow();
         [DllImport("user32.dll")]
         static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr h, StringBuilder name, int capacity);
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         public struct NCOAEP {
@@ -153,6 +155,15 @@ namespace WtSshVault {
             // HWND Handle: pointer-sized HWND value, so the PIN dialog is
             // parented (NULL parent is explicitly discouraged by the docs).
             IntPtr hwnd = GetConsoleWindow();
+            if (hwnd != IntPtr.Zero) {
+                var className = new StringBuilder(64);
+                if (GetClassName(hwnd, className, className.Capacity) > 0
+                    && className.ToString() == "PseudoConsoleWindow") {
+                    // ConPTY's pseudo console is not the visible WT window;
+                    // an owned PIN dialog would stay behind other windows.
+                    hwnd = IntPtr.Zero;
+                }
+            }
             if (hwnd == IntPtr.Zero) hwnd = GetForegroundWindow();
             if (hwnd != IntPtr.Zero) {
                 byte[] hwndBuf = IntPtr.Size == 8
