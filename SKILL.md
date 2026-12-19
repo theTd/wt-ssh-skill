@@ -50,10 +50,29 @@ WT 对这个文件有自己的序列化风格，脚本负责写出 WT 兼容的 
 python <本skill目录>/scripts/wtssh.py [--group <组名>] [--sftp-group <组名>] [--settings <路径>] <子命令>
 ```
 
-Windows 上 `python` 不存在时依次试 `py -3`、`python3`。脚本要求 **Python ≥ 3.12**（f-string 嵌套同类
-引号），低版本会在语法层直接 SyntaxError。所有输出是 JSON（人类可读的报错走 stderr，前缀
-`wtssh: error:`）。`--group`/`--sftp-group`/`--settings`/`--secrets`/`--keys` 都是**子命令之前**的全局参数；
-`--secrets`/`--keys` 指向 vault 目录，演练时可指向副本，等价环境变量为
+**主调用方式就是 `python <本skill目录>/scripts/wtssh.py ...`**（Windows 上 `python` 不存在时依次试 `py -3`、`python3`）。
+当前 Python 缺 `bcrypt` 时，需要解密私钥的子命令会自动 re-exec 到宿主上已验证可用的 Python（见下），不需要手工换解释器。
+
+**不要用 `wtssh.cmd` 传任意子命令或参数**：`%LOCALAPPDATA%\wtssh\wtssh.cmd` 只是给 Windows Terminal 的 routed
+profile 条目用的启动器（`.cmd` 由 `cmd.exe` 解析，`& | < > ^ % !` 等元字符会被 cmd 当作语法），只允许承载经
+`wtssh.py` 校验过的 profile 命令串（routed 命令串受「安全与纪律」的 cmd 元字符红线约束：这些字符一律不得出现）。
+把 `run NAME -- <远端命令>`、`--extra`、标题、路径等自由参数交给 `wtssh.cmd` 会造成本地命令注入。确实想跳过自动
+re-exec 的开销时，直接用宿主 `python.exe` 调 `scripts/wtssh.py`，**不要**经 `.cmd`。
+
+**Python 依赖**：脚本要求 **Python ≥ 3.12**（f-string 嵌套同类引号，低版本会在语法层直接 SyntaxError），
+并需要 `cryptography`；**OpenSSH 私钥解密（`key import`/`key export`/`agent load`、connect/FileZilla 的
+自动入 agent 缓存）还需要 `bcrypt` 包**（`key rename` 只重封 blob、不解密 OpenSSH 私钥，不需要 `bcrypt`）。
+若当前解释器缺 `bcrypt`，需要解密私钥的子命令（`connect`/`open`/`run`、`agent load`、`filezilla`/`fz`、
+`key import`/`key export`）会在**解锁/写任何东西之前**自动改用宿主上已验证可用（Python ≥ 3.12 且
+`cryptography`+`bcrypt` 可导入）的 Python 重新执行一次（候选按需懒探测：现有 `wtssh.cmd` 里记的解释器 →
+`py` 启动器登记的 Python → PATH 上的 `python`/`python3`，前面的验证通过就不再探测后面的），stderr 会打一行
+`wtssh: note: current Python lacks 'bcrypt' ...; re-executing with <路径>`；其余子命令（`list`/`doctor`/`agent status` 等）
+不受影响。设 `WTSSH_NO_REEXEC=1` 可关闭该回退（排查/测试用）；若找不到可用 Python，则继续用当前解释器执行，
+`agent_key_material` 会给出含 `"<当前 python>" -m pip install bcrypt` 以及「用带 `bcrypt` 的 Python 直接运行
+`scripts/wtssh.py`」提示的明确报错。
+
+所有输出是 JSON（人类可读的报错走 stderr，前缀 `wtssh: error:`）。`--group`/`--sftp-group`/`--settings`/`--secrets`/`--keys`
+都是**子命令之前**的全局参数；`--secrets`/`--keys` 指向 vault 目录，演练时可指向副本，等价环境变量为
 `WTSSH_GROUP`/`WTSSH_SFTP_GROUP`/`WTSSH_SETTINGS`/`WTSSH_SECRETS`/`WTSSH_KEYS`。
 
 ## 语言 → 命令对照（核心表）
@@ -412,6 +431,7 @@ vault 是**可选附加层**。没有 TPM / 没做过 `vault init` 的机器上�
 | `WTSSH_AGENT_TTL` | `agent load` 默认有效期（`--ttl` 优先级更高），默认 `8h` |
 | `WTSSH_AUTO_AGENT_TTL` | PIN 解封触发的自动缓存有效期（语法同 `--ttl`），默认 `8h` |
 | `WTSSH_NO_AGENT` | 设为 `1` 时 connect 无视 agent 缓存（与 `--no-agent` 同效） |
+| `WTSSH_NO_REEXEC` | 设为 `1` 时关闭「当前 Python 缺 `bcrypt` 就自动换宿主 Python 重跑」的回退（排查/测试用；此时缺 `bcrypt` 的 `agent_key_material` 会报出带 `pip install bcrypt` 的明确错误）。内部防递归标记 `_WTSSH_REEXECED=1` 由回退自己设置，无需手设 |
 | `WTSSH_NO_HOSTKEY_PROBE` | 设为 `1` 时跳过派发前的交互式 host-key 预检（脚本场景；未知的 host key 届时仍会在连接时失败） |
 | `WTSSH_ALLOW_LOOSE_ACL` | 机密文件的 owner-only DACL 落不了地时（FAT/网络盘等无 ACL 卷），默认**拒绝运行**（fail-closed，密钥/口令映射不落盘）；设为 `1` 才降级为 chmod + 一次性警告继续 |
 | `WTSSH_AUDIT` | 设为 `verbose` 时审计日志记录派发命中/渲染摘要；默认只记未命中与失败 |

@@ -7,21 +7,22 @@ Windows Terminal `ssh` 主机簿管理 skill：用 `scripts/wtssh.py` 增删改�
 ## 目录结构
 
 - `SKILL.md` — agent 指令全文（机制、命令对照表、安全纪律），改行为先读它。
-- `scripts/wtssh.py` — 全部功能的唯一实现（约 400KB，Python ≥ 3.12）。所有输出是 JSON；人类可读报错走 stderr，前缀 `wtssh: error:`。
+- `scripts/wtssh.py` — 全部功能的唯一实现（约 400KB，Python ≥ 3.12 + `cryptography`，解密 OpenSSH 私钥另需 `bcrypt`）。所有输出是 JSON；人类可读报错走 stderr，前缀 `wtssh: error:`。
 - `scripts/cng-vault.ps1` — TPM vault 加解密 helper（密码学细节与进程模型在此）。
 - `scripts/passphrase-prompt.ps1`、`scripts/dpapi.ps1` — 口令弹窗 / DPAPI 辅助。
-- `tests/` — pytest 覆盖（agent、dispatcher、run、sock gate、FileZilla 隧道、SFTP 菜单、DACL、hostkey 探测等）。
+- `tests/` — pytest 覆盖（agent、bcrypt 解释器回退、dispatcher、run、sock gate、FileZilla 隧道、SFTP 菜单、DACL、hostkey 探测等）。
 
 ## 环境要求
 
 - Windows + Windows Terminal（Store 稳定版 / 预览版 / 免安装版，settings.json 自动探测）。
-- Python ≥ 3.12（Windows 上 `python` 不存在时依次试 `py -3`、`python3`）。
+- Python ≥ 3.12（Windows 上 `python` 不存在时依次试 `py -3`、`python3`），并装好 `cryptography`；OpenSSH 私钥解密（`key import`/`key export`/`agent load`、connect/FileZilla 自动缓存进 ssh-agent）还需要 **`bcrypt`** 包（`key rename` 只重封 blob，不需要）。
+  若调用的解释器缺 `bcrypt`（例如 agent/沙箱自带的精简 Python），需要解密私钥的子命令会在解锁/写文件前自动换宿主上已验证可用的 Python 重跑一次（按需懒探测：现有 `wtssh.cmd` 里记的解释器 → `py` 启动器 → PATH 的 `python`/`python3`，前面的通过就不再探测后面的），stderr 打一行 note；`WTSSH_NO_REEXEC=1` 可关闭。主调用方式始终是 `python scripts/wtssh.py ...`；**不要**用 `wtssh.cmd` 承载任意子命令/参数（`.cmd` 经 `cmd.exe` 解析，`& | < > ^ % !` 会注入；它只给 Windows Terminal 的 routed profile 条目用）。想跳过自动 re-exec 的开销就直接用宿主 `python.exe` 调 `scripts/wtssh.py`，不要经 `.cmd`。
 - 可选：TPM（vault：`secret` / `key` / `vault` 子命令才需要）、FileZilla（`filezilla`/`fz` 才需要）、OpenSSH ≥ 8.4（低于此版本 vault 口令退化为终端明示输入）。
 
 ## 快速开始
 
 ```bash
-# 查看主机簿（不带 --group 看全部分组 + ungrouped + hidden）
+# 查看主机簿（缺 bcrypt 的解释器会在需要解密私钥的子命令上自动 re-exec 到宿主 Python）
 python scripts/wtssh.py list
 
 # 加一台主机（默认进 ssh 组；加完按纪律要问用户是否加伴生 SFTP，见下）

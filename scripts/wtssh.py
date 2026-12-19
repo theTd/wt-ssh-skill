@@ -382,10 +382,13 @@ def shim_path() -> Path:
     return Path(os.environ.get("WTSSH_SHIM_DIR", LOCALAPPDATA / "wtssh")) / "wtssh.cmd"
 
 
-def _shim_body() -> bytes:
-    """The canonical launcher: THIS interpreter + this very script."""
+def _shim_body(interpreter: str | None = None) -> bytes:
+    """The canonical launcher: THIS interpreter + this very script (or
+    `interpreter` when given -- a verified bcrypt-capable host Python for a
+    bcrypt-less caller, see ensure_shim)."""
     return ("@echo off\r\n"
-            f'"{sys.executable}" "{SCRIPTS / "wtssh.py"}" %*\r\n').encode("utf-8")
+            f'"{interpreter or sys.executable}" "{SCRIPTS / "wtssh.py"}" '
+            f'%*\r\n').encode("utf-8")
 
 
 def _shim_dead(body: str) -> bool:
@@ -443,13 +446,329 @@ def ensure_shim() -> Path:
     """(Re)write the launcher when its content drifted; returns its path.
     Write operations own CREATE and the "point at the running copy" rule;
     the read-path self-heal above is deliberately narrower -- a live shim
-    naming another live copy of the skill is left untouched there."""
+    naming another live copy of the skill is left untouched there.
+
+    A bcrypt-less caller (sandbox/isolated Python) must not pin the launcher
+    to itself: when `bcrypt` is missing, the launcher points at the first
+    verified bcrypt-capable host Python (_find_bcrypt_python -- which tries
+    the existing shim's own interpreter first), and when no such Python
+    exists an alive existing shim is left alone instead of being
+    downgraded."""
     shim = shim_path()
-    body = _shim_body()
+    interpreter: str | None = None
+    if not _has_bcrypt():
+        interpreter = _find_bcrypt_python()
+        if interpreter is None:
+            try:
+                alive = not _shim_dead(
+                    shim.read_bytes().decode("utf-8", "replace"))
+            except OSError:
+                alive = False
+            if alive:
+                return shim
+    body = _shim_body(interpreter)
     if not shim.exists() or shim.read_bytes() != body:
         shim.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(shim, body)
     return shim
+
+
+# ----------------------------------------- bcrypt interpreter fallback
+#
+# `cryptography` decrypts OpenSSH-format private keys through the optional
+# `bcrypt` package (load_ssh_private_key -> UnsupportedAlgorithm('Need
+# bcrypt module') when it is absent). A sandbox/isolated Python that ships
+# `cryptography` but not `bcrypt` (observed live: Doubao CLI's bundled
+# Python 3.13) therefore unwraps the vault (AESGCM), lets ssh connect via
+# askpass, and exits 0 -- but agent_key_material() cannot re-serialize the
+# key, so agent_stage_unlocked() only warns, ssh-agent stays uncached and
+# every next command asks for a fresh TPM PIN; ensure_askpass_dispatcher()
+# would also repoint wtssh-askpass.cmd at that interpreter. Commands that
+# decrypt / re-encrypt OpenSSH keys re-exec ONCE into a host Python that
+# actually has `bcrypt` BEFORE heal_shim() and BEFORE the subcommand runs:
+# zero secrets exist yet, so none can cross the process boundary.
+
+_BCRYPT_REEXEC_ENV = "_WTSSH_REEXECED"
+_BCRYPT_PROBE = ("import sys, cryptography, bcrypt; "
+                 "assert sys.version_info >= (3, 12)")
+_PY_EXE_RE = re.compile(r"^python[\d.]*\.exe$", re.IGNORECASE)
+# Python-injection variables stripped from every probe and re-exec child
+# (compared upper-cased: Windows env names are case-insensitive).
+_PYTHON_ENV_STRIP = frozenset(n.upper() for n in (
+    "PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONSTARTUP",
+    "PYTHONEXECUTABLE", "__PYVENV_LAUNCHER__"))
+
+
+def _needs_bcrypt(args) -> bool:
+    """True when this invocation may parse or re-encrypt OpenSSH key
+    material in-process (`cryptography` needs `bcrypt` for that):
+
+      * connect / open / run -- the PIN path's unwrap-triggered auto-stage
+        (agent_stage_unlocked -> agent_key_material). Dry runs touch no
+        vault; --no-agent / WTSSH_NO_AGENT=1 skip the agent entirely and
+        ssh itself decrypts the container via askpass, so neither needs it.
+      * `agent load` -- agent_key_material on every key of the batch.
+      * filezilla / fz -- PPK export (ppk_export_bytes -> _load_private_key)
+        and the tunnel's auto-stage. --no-open / --remove-site never export
+        a vault key (and --tunnel refuses both).
+      * `key import` (verify_passphrase + rekey_bytes) and `key export`
+        (rekey_bytes). `key rename` only re-seals the blob and never
+        decrypts key material, so it stays on the invoking interpreter.
+
+    Everything else -- list/show/doctor/print/guid, the entry write
+    commands, secret/vault management, agent status/unload, __askpass,
+    key rename/list/remove -- never touches key material and must keep
+    running on whatever Python invoked it."""
+    cmd = getattr(args, "cmd", None)
+    if cmd in ("connect", "open", "run"):
+        if os.environ.get("WTSSH_RENDER_DRY") == "1":
+            return False
+        return agent_wanted(args)  # reads --no-agent + WTSSH_NO_AGENT
+    if cmd == "agent":
+        return getattr(args, "agent_cmd", None) == "load"
+    if cmd in ("filezilla", "fz"):
+        return not (getattr(args, "no_open", False)
+                    or getattr(args, "remove_site", False))
+    if cmd == "key":
+        return getattr(args, "key_cmd", None) in ("import", "export")
+    return False
+
+
+def _has_bcrypt() -> bool:
+    """Can THIS interpreter decrypt OpenSSH key containers in-process?"""
+    try:
+        import bcrypt  # noqa: F401  (presence check only)
+    except Exception:
+        return False
+    return True
+
+
+def _clean_python_env() -> dict[str, str]:
+    """Environment for probing / re-execing another interpreter: strip the
+    Python-injection variables (a bogus or hostile PYTHONHOME / PYTHONPATH /
+    PYTHONNOUSERSITE / PYTHONSTARTUP / PYTHONEXECUTABLE /
+    __PYVENV_LAUNCHER__ in the caller's env would steer the child or plant
+    modules ahead of site-packages), keep everything else (WTSSH_*, system
+    vars) and pin NoDefaultCurrentDirectoryInExePath=1 so bare-name lookups
+    in the child never start at the CWD."""
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in _PYTHON_ENV_STRIP}
+    env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    return env
+
+
+def _exe_key(path: str) -> str:
+    """Dedup / identity key for an interpreter path (case-folded absolute)."""
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _python_candidate(path: str | None) -> str | None:
+    """`path` when it may be probed/spawned as the fallback interpreter:
+    an absolute existing file whose NAME looks like a Python console
+    executable (python.exe / python3.exe / python3.15.exe), outside the
+    CWD, and not this very interpreter. Anything else -- relative path,
+    CWD-planted exe, arbitrary .exe named by a shim, the current Python --
+    is refused before any subprocess is spawned."""
+    if not path or not os.path.isabs(path) or not os.path.isfile(path):
+        return None
+    if not _PY_EXE_RE.match(os.path.basename(path)):
+        return None
+    if _bin_in_cwd(path):
+        return None
+    if _exe_key(path) == _exe_key(sys.executable):
+        return None
+    return path
+
+
+def _run_probe(argv: list[str], cwd: str | None = None):
+    """Run a short-lived interpreter probe: stdin detached (never blocks on
+    a console prompt), output captured, 5s timeout, sanitized environment
+    (_clean_python_env: no PYTHONHOME/PYTHONPATH/...) and -- when a
+    candidate executable is probed -- cwd pinned to that executable's own
+    directory so the caller's CWD is neither on sys.path nor the working
+    directory. None on any spawn failure/timeout -- a broken candidate is
+    simply skipped. Output is decoded as UTF-8 with replacement so a
+    locale/path mismatch can never raise inside subprocess.run."""
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL,
+                              capture_output=True, encoding="utf-8",
+                              errors="replace", timeout=5,
+                              env=_clean_python_env(), cwd=cwd)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _shim_interpreter() -> str | None:
+    """The interpreter token of an existing wtssh.cmd launcher, parsed with
+    the same quoted-token rule as _shim_dead(): the quoted token right
+    before the `wtssh.py` token. The .cmd is only READ, never executed, and
+    the token is still vetted by _python_candidate before use."""
+    try:
+        body = shim_path().read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return None
+    quoted = re.findall(r'"([^"]*)"', body)
+    at = next((i for i, q in enumerate(quoted)
+               if Path(q).name.lower() == "wtssh.py"), None)
+    if not at:  # no script token, or it is first (no interpreter before it)
+        return None
+    return quoted[at - 1]
+
+
+def _py_launcher_pythons(py_exe: str) -> list[str]:
+    """Interpreters registered with the Windows py launcher: `py -0p`
+    (newest 3.x first as printed; we sort by version to be sure), falling
+    back to `py -3 -c ...` for launchers too old to know -0p. Raw paths
+    only -- _find_bcrypt_python vets and validates each one."""
+    rows: list[tuple[tuple[int, int], str]] = []
+    cwd = os.path.dirname(py_exe) or None
+    out = _run_probe([py_exe, "-0p"], cwd=cwd)
+    if out is not None and out.returncode == 0:
+        for line in (out.stdout or "").splitlines():
+            # ` -V:3.15 *        C:\...\Python315\python.exe`
+            m = re.match(r"^\s*-V:(\S+)\s+(?:\*\s+)?(.+?)\s*$", line)
+            if not m:
+                continue
+            tag, path = m.group(1), m.group(2).strip().strip('"')
+            vm = re.match(r"(\d+)\.(\d+)", tag)
+            ver = (int(vm.group(1)), int(vm.group(2))) if vm else (0, 0)
+            rows.append((ver, path))
+    if not rows:
+        out = _run_probe([py_exe, "-3", "-P", "-X", "utf8", "-c",
+                          "import sys; print(sys.executable)"], cwd=cwd)
+        if out is not None and out.returncode == 0:
+            lines = [ln.strip() for ln in (out.stdout or "").splitlines()
+                     if ln.strip()]
+            if lines:
+                return [lines[-1]]
+        return []
+    rows.sort(key=lambda r: r[0], reverse=True)  # stable: ties keep output order
+    return [path for _ver, path in rows]
+
+
+def _python_has_bcrypt(cand: str) -> bool:
+    """Validate a candidate before trusting it with a re-exec: it must be
+    Python >= 3.12 and import both `cryptography` and `bcrypt` (exit 0).
+
+    `-P` (safe path, 3.11+) keeps the CWD off sys.path so a CWD-planted
+    bcrypt.py / cryptography.py can neither run code nor spoof this probe;
+    `-I` is deliberately NOT used because on Windows cryptography/bcrypt
+    may live in the user site-packages (%APPDATA%\\Python\\...), which -I
+    would disable. cwd is the candidate's own directory and the env is
+    sanitized (_clean_python_env)."""
+    out = _run_probe([cand, "-B", "-P", "-c", _BCRYPT_PROBE],
+                     cwd=os.path.dirname(cand) or None)
+    return out is not None and out.returncode == 0
+
+
+def _find_bcrypt_python() -> str | None:
+    """First VERIFIED host Python (>= 3.12, cryptography + bcrypt) to
+    re-exec into when this interpreter lacks `bcrypt`. Candidate order,
+    deduped by normcase(abspath(...)) and never the current interpreter:
+
+      1. the interpreter named by the existing wtssh.cmd launcher
+         (the install already trusts it for routed tabs);
+      2. interpreters registered with the Windows py launcher, newest first;
+      3. `python` / `python3` PATH hits (_path_hits: relative / CWD excluded).
+
+    LAZY: each source is probed only when every earlier source produced no
+    verified candidate -- when the shim interpreter already passes, the py
+    launcher is never spawned and PATH is never scanned. Every candidate is
+    vetted by _python_candidate (absolute existing python*.exe outside the
+    CWD) and then validated by _python_has_bcrypt in a 5s detached probe;
+    the first that exits 0 wins."""
+    os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
+    seen: set[str] = set()
+
+    def verify(path: str | None) -> str | None:
+        cand = _python_candidate(path)
+        if cand is None:
+            return None
+        key = _exe_key(cand)
+        if key in seen:
+            return None
+        seen.add(key)
+        return cand if _python_has_bcrypt(cand) else None
+
+    hit = verify(_shim_interpreter())
+    if hit is not None:
+        return hit
+
+    py_found = find_bin("py")
+    py_hits: list[str] = []
+    for py in ([py_found] if py_found else []) + _path_hits("py"):
+        if py and _exe_key(py) not in {_exe_key(p) for p in py_hits}:
+            py_hits.append(py)
+    for py in py_hits:
+        for path in _py_launcher_pythons(py):
+            hit = verify(path)
+            if hit is not None:
+                return hit
+
+    for name in ("python", "python3"):
+        for hit_path in _path_hits(name):
+            hit = verify(hit_path)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _maybe_reexec_for_bcrypt(args, raw: list[str]) -> None:
+    """Re-exec the CLI under a bcrypt-capable host Python when THIS
+    interpreter lacks `bcrypt` and the subcommand needs it.
+
+    Only called from main() for a real CLI invocation (argv is None), after
+    argparse and BEFORE heal_shim() / args.func(args): nothing has been
+    decrypted, healed or written yet, and no secret can cross the process
+    boundary. stdin/stdout/stderr are INHERITED UNTOUCHED (run's stdout
+    purity contract, interactive prompts and pipes behave identically);
+    the single note goes to stderr. `raw` is the original argv, so a
+    re-executed bare form (`wtssh NAME cmd`) parses the same way. The child
+    gets the sanitized environment (_clean_python_env: no PYTHONHOME /
+    PYTHONPATH / ...) plus _WTSSH_REEXECED=1 for the one-shot recursion
+    guard.
+
+    `_WTSSH_REEXECED` is POPPED from os.environ on entry (read into a local
+    first): the re-executed child itself never re-execs again, and any
+    grandchild it spawns (ssh, FileZilla, a nested wtssh) does not inherit a
+    sticky flag. WTSSH_NO_REEXEC=1 is the user opt-out.
+
+    The child is waited for with Popen in a KeyboardInterrupt loop: Ctrl-C
+    hits the whole console group (the child sees it too); the wrapper keeps
+    waiting and exits with the child's REAL exit code instead of dying on
+    the first KeyboardInterrupt. Returns None without re-execing when not
+    needed or when no verified candidate exists -- the subcommand then runs
+    here and agent_key_material() raises its actionable `bcrypt` error."""
+    already_reexeced = os.environ.pop(_BCRYPT_REEXEC_ENV, None) == "1"
+    if already_reexeced:
+        return
+    if os.environ.get("WTSSH_NO_REEXEC") == "1":
+        return
+    if not _needs_bcrypt(args) or _has_bcrypt():
+        return
+    cand = _find_bcrypt_python()
+    if cand is None:
+        return
+    argv = [cand, *(["-B"] if sys.dont_write_bytecode else []),
+            str(SCRIPTS / "wtssh.py"), *raw]
+    print(f"wtssh: note: current Python lacks 'bcrypt' "
+          f"({sys.executable}); re-executing with {cand}", file=sys.stderr)
+    env = _clean_python_env()
+    env[_BCRYPT_REEXEC_ENV] = "1"
+    try:
+        proc = subprocess.Popen(argv, env=env)
+    except OSError as e:
+        print(f"wtssh: warning: could not re-execute with {cand} ({e}); "
+              f"continuing with {sys.executable}", file=sys.stderr)
+        return
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:
+            # Ctrl-C reaches the child too; keep waiting for its real code.
+            continue
+    sys.exit(rc)
 
 
 # ------------------------------------------------------- load / save
@@ -5132,8 +5451,12 @@ def verify_passphrase(keydata: bytes, passphrase: str) -> bool:
     except (TypeError, ValueError):
         return False
     except UnsupportedAlgorithm as e:
+        if _has_bcrypt():
+            die(f"cannot parse this key container: {e} (unsupported key "
+                f"type, cipher or container; re-import it as OpenSSH/PEM)", 5)
         die(f"cannot parse this key container: {e} (the 'bcrypt' package "
-            f"is required for OpenSSH-format keys)", 5)
+            f"is required for OpenSSH-format keys: install it with "
+            f"\"{sys.executable}\" -m pip install bcrypt)", 5)
 
 
 def argv_option_slots(toks: list[str]) -> tuple[int, list[tuple[int, int]]]:
@@ -5673,7 +5996,17 @@ def agent_key_material(keydata: bytes, pw: str) -> tuple[bytes, bytes]:
     """(pub_line, unencrypted_container) from vault key bytes + passphrase.
     Raises ValueError with a re-import hint when the format is foreign or
     the passphrase is wrong (cryptography raises ValueError -- and
-    TypeError for a missing password on an encrypted key)."""
+    TypeError for a missing password on an encrypted key).
+
+    cryptography raises UnsupportedAlgorithm('Need bcrypt module') when the
+    optional `bcrypt` package is missing: only THEN is it turned into a
+    ValueError that names THIS interpreter and the `pip install bcrypt` /
+    run-this-script-with-a-capable-Python remediation (never suggesting a
+    .cmd wrapper -- .cmd goes through cmd.exe and free-form arguments must
+    not). With `bcrypt` installed, an UnsupportedAlgorithm means an
+    unsupported key type / cipher / container, and is reported as that --
+    WITHOUT a pointless pip hint."""
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives import serialization as _ser
     password = pw.encode("utf-8") if pw else None
     priv = None
@@ -5682,6 +6015,21 @@ def agent_key_material(keydata: bytes, pw: str) -> tuple[bytes, bytes]:
             priv = _ser.load_ssh_private_key(keydata, password=password)
         except ValueError:
             priv = _ser.load_pem_private_key(keydata, password=password)
+    except UnsupportedAlgorithm as e:
+        if _has_bcrypt():
+            raise ValueError(
+                f"cannot decrypt this private key with Python "
+                f"{sys.executable}: {e} -- cryptography raised "
+                f"UnsupportedAlgorithm (unsupported key type, cipher or "
+                f"container); re-import it in an OpenSSH/PEM format "
+                f"('wtssh key remove <name>' + 'wtssh key import <name> "
+                f"<file>')") from e
+        raise ValueError(
+            f"cannot decrypt this OpenSSH key with Python {sys.executable}: "
+            f"{e} -- OpenSSH private key decryption requires the 'bcrypt' "
+            f"package; install it with \"{sys.executable}\" -m pip install "
+            f"bcrypt, or run {SCRIPTS / 'wtssh.py'} directly with a Python "
+            f"that has 'bcrypt'") from e
     except (ValueError, TypeError) as e:
         raise ValueError(
             f"cannot unlock this key material ({e}); it may use a format "
@@ -8816,6 +9164,13 @@ def main(argv=None):
     ap = build_parser()
     raw = list(sys.argv[1:]) if argv is None else list(argv)
     args = ap.parse_args(_bare_run_rewrite(ap, raw))
+    if argv is None:
+        # Real CLI invocation only: a bcrypt-less interpreter (sandbox/
+        # isolated Python) hands bcrypt-needing subcommands to a verified
+        # host Python BEFORE heal_shim() / args.func(args) -- no shim is
+        # repointed and no secret is decrypted in the wrong process. In-
+        # process main([...]) callers (unit tests) are never re-executed.
+        _maybe_reexec_for_bcrypt(args, raw)
     # --group / --sftp-group win over $WTSSH_GROUP / $WTSSH_SFTP_GROUP,
     # which defaulted at import time
     if args.group is not None:
